@@ -423,12 +423,15 @@ def map_stream_error_to_exception(
     headers: httpx.Headers | None = None,
     logging_obj: LiteLLMLoggingObj | None = None,
 ) -> Exception:
-    from litellm.llms.base_llm.chat.transformation import BaseLLMException
+    from litellm.llms.base_llm.chat.transformation import BaseLLMException, RequestBodySizeLLMException
 
     error_message, error_type, error_code = _error_event_fields(error_obj)
     status_code: Final = _status_code_for_error_event(error_message, error_type, error_code)
     error_fields: Final = {"message": error_message, "type": error_type, "code": error_code}
-    provider_exception: Final = BaseLLMException(
+    exception_class: Final[type[BaseLLMException]] = (
+        RequestBodySizeLLMException if _is_request_body_size_event(error_message, error_code) else BaseLLMException
+    )
+    provider_exception: Final = exception_class(
         status_code=status_code,
         message=f"Error code: {status_code} - {json.dumps({'error': error_fields})}",
         body={**_provider_error_fields(error_obj), **error_fields},

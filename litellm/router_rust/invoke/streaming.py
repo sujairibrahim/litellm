@@ -3484,10 +3484,6 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _RequestTooLargeFallsBack:
-    """A body the provider refused for its size is handed to the fallbacks, since another deployment
-    may take a larger one, while the stream itself raises that 413 as it would outside a Router. An
-    iterator rather than an async generator, so a stream dropped unclosed frees its request at once."""
-
     items: AsyncIterator[object]
     model: str
     llm_provider: str

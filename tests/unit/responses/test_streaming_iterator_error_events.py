@@ -47,6 +47,7 @@ from litellm.responses.streaming_iterator import (
     ResponsesWebSocketStreaming,
     SyncResponsesAPIStreamingIterator,
     _status_code_for_error_fields,
+    map_stream_error_to_exception,
     stream_error_status_and_message,
 )
 from litellm.utils import ProviderConfigManager
@@ -235,6 +236,31 @@ def test_stream_error_status_takes_the_body_size_message_over_the_context_length
     code: str, message: str, status: int
 ) -> None:
     assert stream_error_status_and_message({"code": code, "message": message}) == (status, message)
+
+
+@pytest.mark.parametrize(
+    "provider,message",
+    (
+        *(
+            pytest.param(provider, REQUEST_BODY_SIZE_MESSAGE, id=provider)
+            for provider in ("openai", "azure", "openrouter", "bedrock_mantle", "vertex_ai", "anthropic")
+        ),
+        pytest.param(
+            "litellm_proxy",
+            "litellm.ContextWindowExceededError: litellm.BadRequestError: ContextWindowExceededError: "
+            f"OpenAIException - {REQUEST_BODY_SIZE_MESSAGE}",
+            id="litellm_proxy",
+        ),
+    ),
+)
+def test_streamed_body_size_failure_is_the_same_413_bad_request_for_every_provider(provider: str, message: str) -> None:
+    error: Final = map_stream_error_to_exception(
+        {"code": "context_length_exceeded", "message": message}, "gpt-5", provider
+    )
+    assert isinstance(error, litellm.BadRequestError), repr(error)
+    assert not isinstance(error, litellm.ContextWindowExceededError), repr(error)
+    assert error.status_code == 413
+    assert REQUEST_BODY_SIZE_MESSAGE in str(error)
 
 
 @pytest.mark.parametrize("provider", ("openai", "azure", "bedrock"))

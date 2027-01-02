@@ -1005,6 +1005,13 @@ async def test_an_image_stream_blocked_before_its_first_event_falls_back_on_cont
 
 
 _OVERSIZED_API_BASE: Final = "https://oversized.example.test/v1"
+_OVERSIZED_DEPLOYMENTS: Final = (
+    pytest.param({"model": "openai/gpt-5", "api_base": _OVERSIZED_API_BASE}, id="openai"),
+    pytest.param(
+        {"model": "azure/gpt-5", "api_base": "https://oversized.openai.azure.com", "api_version": "2025-03-01-preview"},
+        id="azure",
+    ),
+)
 _LARGER_BODY_API_BASE: Final = "https://larger-body.example.test/v1"
 _REQUEST_BODY_SIZE_FAILURE: Final = {
     "type": "response.failed",
@@ -1056,13 +1063,20 @@ def _responses_event_stream(*events: Mapping[str, object]) -> httpx.Response:
     )
 
 
-def _body_size_router(monkeypatch: pytest.MonkeyPatch, fallbacks: Sequence[Mapping[str, Sequence[str]]]) -> litellm.Router:
+def _body_size_router(
+    monkeypatch: pytest.MonkeyPatch,
+    oversized: Mapping[str, str],
+    fallbacks: Sequence[Mapping[str, Sequence[str]]],
+) -> litellm.Router:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     return litellm.Router(
         model_list=[
-            {"model_name": name, "litellm_params": {"model": "openai/gpt-5", "api_base": api_base, "api_key": "test"}}
-            for name, api_base in (("oversized", _OVERSIZED_API_BASE), ("larger-body", _LARGER_BODY_API_BASE))
+            {"model_name": "oversized", "litellm_params": {**oversized, "api_key": "test"}},
+            {
+                "model_name": "larger-body",
+                "litellm_params": {"model": "openai/gpt-5", "api_base": _LARGER_BODY_API_BASE, "api_key": "test"},
+            },
         ],
         fallbacks=[dict(group) for group in fallbacks],
         num_retries=0,
@@ -1071,16 +1085,17 @@ def _body_size_router(monkeypatch: pytest.MonkeyPatch, fallbacks: Sequence[Mappi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("oversized", _OVERSIZED_DEPLOYMENTS)
 async def test_a_responses_stream_refused_for_its_body_size_falls_back_to_a_deployment_that_takes_it(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, oversized: Mapping[str, str]
 ) -> None:
-    refused: Final = respx_mock.post(f"{_OVERSIZED_API_BASE}/responses").mock(
+    refused: Final = respx_mock.post(url__startswith=oversized["api_base"]).mock(
         return_value=_responses_event_stream(_REQUEST_BODY_SIZE_FAILURE)
     )
     taken: Final = respx_mock.post(f"{_LARGER_BODY_API_BASE}/responses").mock(
         return_value=_responses_event_stream(*_larger_body_completion())
     )
-    router: Final = _body_size_router(monkeypatch, [{"oversized": ["larger-body"]}])
+    router: Final = _body_size_router(monkeypatch, oversized, [{"oversized": ["larger-body"]}])
 
     stream: Final = await router.aresponses(model="oversized", input="hi", stream=True)
     events: Final = [event async for event in stream]
@@ -1090,13 +1105,14 @@ async def test_a_responses_stream_refused_for_its_body_size_falls_back_to_a_depl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("oversized", _OVERSIZED_DEPLOYMENTS)
 async def test_a_responses_stream_refused_for_its_body_size_with_no_fallback_raises_the_413(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, oversized: Mapping[str, str]
 ) -> None:
-    refused: Final = respx_mock.post(f"{_OVERSIZED_API_BASE}/responses").mock(
+    refused: Final = respx_mock.post(url__startswith=oversized["api_base"]).mock(
         return_value=_responses_event_stream(_REQUEST_BODY_SIZE_FAILURE)
     )
-    router: Final = _body_size_router(monkeypatch, [])
+    router: Final = _body_size_router(monkeypatch, oversized, [])
 
     stream: Final = await router.aresponses(model="oversized", input="hi", stream=True)
     with pytest.raises(litellm.BadRequestError) as raised:

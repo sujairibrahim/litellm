@@ -77,6 +77,10 @@ class RelayOnlyBodyLLMException(BaseLLMException):
     pass
 
 
+class RequestBodySizeLLMException(BaseLLMException):
+    pass
+
+
 _NO_ATTRIBUTION_HEADERS: Final[Mapping[str, str]] = types.MappingProxyType({})
 
 

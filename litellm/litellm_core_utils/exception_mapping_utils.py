@@ -37,7 +37,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string as redact_secret_string
-from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
+from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException, RequestBodySizeLLMException
 from litellm.llms.bedrock.common_utils import bedrock_model_reaches_converse_by_default
 from litellm.llms.bigmodel.common_utils import raise_bigmodel_business_error
 from litellm.llms.minimax.common_utils import minimax_safety_error
@@ -494,12 +494,6 @@ def is_request_body_size_error_message(error_str: str) -> bool:
 
 
 def _is_http_413_request_body_size_error(original_exception: object, error_str: str) -> bool:
-    """
-    Some OpenAI-compatible providers reject an oversized request body with HTTP 413 and
-    still put "code": "context_length_exceeded" in the body, even though the token window
-    was not exceeded (litellm#60584). Such a byte-size rejection must not be mapped to
-    ContextWindowExceededError, which would trigger context_window_fallbacks.
-    """
     return getattr(original_exception, "status_code", None) == 413 and is_request_body_size_error_message(error_str)
 
 
@@ -3109,6 +3103,7 @@ def exception_type(
 
             # The text of a twice-rejected request echoes the caller, so it must not pick the error class.
             echoes_the_request: Final = isinstance(original_exception, OpenAIRejectedResendError)
+            rejects_the_body_size: Final = isinstance(original_exception, RequestBodySizeLLMException)
 
             if not echoes_the_request and (
                 isinstance(original_exception, httpx.TimeoutException)
@@ -3130,7 +3125,7 @@ def exception_type(
                 )
 
             if (
-                custom_llm_provider == "litellm_proxy" and not echoes_the_request
+                custom_llm_provider == "litellm_proxy" and not echoes_the_request and not rejects_the_body_size
             ):  # handle special case where calling litellm proxy + exception str contains error message
                 extract_and_raise_litellm_exception(
                     response=_without_credentials(_litellm_proxy_response(mappable_exception, custom_llm_provider)),
@@ -3141,6 +3136,7 @@ def exception_type(
                 )
             if (
                 echoes_the_request
+                or rejects_the_body_size
                 or custom_llm_provider == "openai"
                 or custom_llm_provider == "text-completion-openai"
                 or custom_llm_provider == "custom_openai"
