@@ -3413,7 +3413,11 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
         response_id_exposed = False  # rebind-ok: set once, before an early-released event is yielded
         output_started = False  # rebind-ok: set at the first event that is not held
         try:
-            source: Final = cast("AsyncIterator[object]", source_iterator)  # cast-ok: an async stream
+            source: Final = _RequestTooLargeFallsBack(
+                cast("AsyncIterator[object]", source_iterator).__aiter__(),  # cast-ok: an async stream
+                source_iterator.model or "",
+                source_iterator.custom_llm_provider or "",
+            )
             items: Final = (
                 _until_first_output(source, deadline, is_model_output, expired)
                 if deadline is not None and expired is not None
@@ -3476,6 +3480,28 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
     )
     wrapper_ref: Final[_ResponsesWrapperRef] = weakref.ref(wrapper)
     return wrapper
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _RequestTooLargeFallsBack:
+    """A body the provider refused for its size is handed to the fallbacks, since another deployment
+    may take a larger one, while the stream itself raises that 413 as it would outside a Router. An
+    iterator rather than an async generator, so a stream dropped unclosed frees its request at once."""
+
+    items: AsyncIterator[object]
+    model: str
+    llm_provider: str
+
+    def __aiter__(self) -> "_RequestTooLargeFallsBack":
+        return self
+
+    async def __anext__(self) -> object:
+        try:
+            return await self.items.__anext__()
+        except litellm_exceptions.BadRequestError as e:
+            if _stream_raised_error_status(e) != 413:
+                raise
+            raise _stream_pre_content_error(e, self.model, self.llm_provider) from e
 
 
 def _raise_released_stream_error(attempt: StreamAttempt, e: MidStreamFallbackError) -> NoReturn:

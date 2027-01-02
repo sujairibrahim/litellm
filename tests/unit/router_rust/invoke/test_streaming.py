@@ -1004,6 +1004,108 @@ async def test_an_image_stream_blocked_before_its_first_event_falls_back_on_cont
     assert blocked_upstream.closed
 
 
+_OVERSIZED_API_BASE: Final = "https://oversized.example.test/v1"
+_LARGER_BODY_API_BASE: Final = "https://larger-body.example.test/v1"
+_REQUEST_BODY_SIZE_FAILURE: Final = {
+    "type": "response.failed",
+    "sequence_number": 0,
+    "response": {
+        "id": "resp_oversized",
+        "object": "response",
+        "status": "failed",
+        "error": {
+            "code": "context_length_exceeded",
+            "message": "Request bodies must be at most 64 MiB. Please reduce the length of the messages or attachments.",
+        },
+    },
+}
+
+
+def _larger_body_completion() -> Sequence[Mapping[str, object]]:
+    completed: Final = {
+        "id": "resp_larger_body",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "model": "gpt-5",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_larger_body",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "taken", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+    return (
+        {"type": "response.created", "sequence_number": 0, "response": {**completed, "status": "in_progress"}},
+        {"type": "response.completed", "sequence_number": 1, "response": completed},
+    )
+
+
+def _responses_event_stream(*events: Mapping[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events),
+    )
+
+
+def _body_size_router(monkeypatch: pytest.MonkeyPatch, fallbacks: Sequence[Mapping[str, Sequence[str]]]) -> litellm.Router:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-5", "api_base": api_base, "api_key": "test"}}
+            for name, api_base in (("oversized", _OVERSIZED_API_BASE), ("larger-body", _LARGER_BODY_API_BASE))
+        ],
+        fallbacks=[dict(group) for group in fallbacks],
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_responses_stream_refused_for_its_body_size_falls_back_to_a_deployment_that_takes_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused: Final = respx_mock.post(f"{_OVERSIZED_API_BASE}/responses").mock(
+        return_value=_responses_event_stream(_REQUEST_BODY_SIZE_FAILURE)
+    )
+    taken: Final = respx_mock.post(f"{_LARGER_BODY_API_BASE}/responses").mock(
+        return_value=_responses_event_stream(*_larger_body_completion())
+    )
+    router: Final = _body_size_router(monkeypatch, [{"oversized": ["larger-body"]}])
+
+    stream: Final = await router.aresponses(model="oversized", input="hi", stream=True)
+    events: Final = [event async for event in stream]
+
+    assert [getattr(event, "type", None) for event in events] == ["response.created", "response.completed"]
+    assert (refused.call_count, taken.call_count) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_responses_stream_refused_for_its_body_size_with_no_fallback_raises_the_413(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused: Final = respx_mock.post(f"{_OVERSIZED_API_BASE}/responses").mock(
+        return_value=_responses_event_stream(_REQUEST_BODY_SIZE_FAILURE)
+    )
+    router: Final = _body_size_router(monkeypatch, [])
+
+    stream: Final = await router.aresponses(model="oversized", input="hi", stream=True)
+    with pytest.raises(litellm.BadRequestError) as raised:
+        _ = [event async for event in stream]
+
+    assert not isinstance(raised.value, litellm.ContextWindowExceededError), raised.value
+    assert (raised.value.status_code, refused.call_count) == (413, 1)
+
+
 @pytest.mark.parametrize("separator", [b"", b" "], ids=["no_space_after_colon", "space_after_colon"])
 @pytest.mark.asyncio
 async def test_messages_text_deltas_reach_the_client_as_they_arrive_while_a_retry_can_take_over(separator: bytes):
